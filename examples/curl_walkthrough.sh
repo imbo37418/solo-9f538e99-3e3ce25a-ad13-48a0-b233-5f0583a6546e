@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # 用 curl 走一遍完整 API 流程（可逐段复制，或直接运行：bash examples/curl_walkthrough.sh）
+# 成批 token 更正（分词纠错）的专项走查见：
+#   BASE=http://127.0.0.1:8000 bash examples/correction_walkthrough.sh
 set -euo pipefail
 
 BASE="${BASE:-http://127.0.0.1:8000}"

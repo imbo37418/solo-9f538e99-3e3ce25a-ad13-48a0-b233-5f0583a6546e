@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal, Union
+from typing import Any, Literal, Union
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class RoundCreate(BaseModel):
@@ -86,6 +86,138 @@ class SampleIn(BaseModel):
         if self.sample_id is None:
             return None
         return str(self.sample_id)
+
+
+class SampleCorrectionIn(BaseModel):
+    """一条样本的 token 序列更正（批次中的一项）。
+
+    更正只针对**仍在待领队列**中的样本：服务端会逐条核对
+    ``old_token_ids`` 是否与当前在队序列完全一致，并按交样规则
+    校验 ``new_token_ids``（非空、非负整数、长度不超过开轮 pack_len）。
+    """
+
+    sample_id: Union[str, int] = Field(
+        ...,
+        description="待更正样本的轮次内编号；必须与提交时的 sample_id 一致。",
+        examples=["s-0001"],
+    )
+    old_token_ids: list[int] = Field(
+        ...,
+        min_length=1,
+        description="更正前的旧序列；必须与服务端当前在队序列逐 token 完全相符，"
+        "否则该条回报 old_sequence_mismatch，整批不生效。",
+        examples=[[101, 203, 45, 77]],
+    )
+    new_token_ids: list[int] = Field(
+        ...,
+        min_length=1,
+        description="更正后的新序列；须符合交样规则：非空、全部为非负整数、"
+        "长度不超过开轮 pack_len（超长在整批校验中回报 new_sequence_too_long）。",
+        examples=[[101, 205, 45, 88]],
+    )
+
+    @field_validator("old_token_ids", "new_token_ids")
+    @classmethod
+    def _validate_token_ids(cls, value: list[int]) -> list[int]:
+        for token in value:
+            if isinstance(token, bool) or not isinstance(token, int):
+                raise ValueError("token_ids 必须全部为整数")
+            if token < 0:
+                raise ValueError("token_ids 不允许负数")
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_alternative_keys(cls, data: Any) -> Any:
+        """兼容少量常见字段命名变体（主契约仍是 sample_id/old_token_ids/new_token_ids）。"""
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "sample_id" not in normalized and "id" in normalized:
+            normalized["sample_id"] = normalized["id"]
+        for primary, aliases in (
+            ("old_token_ids", ("old_tokens", "old_seq", "old_sequence", "old")),
+            ("new_token_ids", ("new_tokens", "new_seq", "new_sequence", "new")),
+        ):
+            if primary not in normalized:
+                for alias in aliases:
+                    if alias in normalized:
+                        normalized[primary] = normalized[alias]
+                        break
+        return normalized
+
+    @property
+    def normalized_sample_id(self) -> str:
+        return str(self.sample_id)
+
+
+class CorrectionBatchIn(BaseModel):
+    """成批更正请求体。
+
+    同一批内 ``sample_id`` 互不重复；整批满足全部写入条件时原子生效，
+    否则返回 409 ``correction_batch_rejected`` 并在
+    ``error.details.failures`` 中逐条给出不符样本与原因，队列保持原状。
+
+    除主字段 ``corrections`` 外，也接受别名键 ``items``
+    （兼容不同调用方的批次命名）。
+    """
+
+    corrections: list[SampleCorrectionIn] = Field(
+        ...,
+        min_length=1,
+        description="本批更正条目，至少 1 条；同批 sample_id 不得重复。",
+        examples=[
+            [
+                {
+                    "sample_id": "s-0001",
+                    "old_token_ids": [101, 203, 45, 77],
+                    "new_token_ids": [101, 205, 45, 88],
+                },
+                {
+                    "sample_id": "s-0002",
+                    "old_token_ids": [12, 13, 14],
+                    "new_token_ids": [12, 13, 99, 14],
+                },
+            ]
+        ],
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_batch_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "corrections" not in data:
+            for alias in ("items", "updates", "correction_items", "batch"):
+                if alias in data:
+                    return {**data, "corrections": data[alias]}
+        return data
+
+
+class CorrectionItemOut(BaseModel):
+    """单条更正生效后的回执（排位与编号信息）。"""
+
+    sample_id: str
+    seq: int = Field(..., description="样本提交时分配的轮次内序号，更正后不变。")
+    queue_position: int = Field(
+        ..., description="更正后在待领队列中的下标（0 起）；原位替换，排位不变。"
+    )
+    old_length: int
+    new_length: int
+
+
+class CorrectionBatchOut(BaseModel):
+    """整批更正成功回执。"""
+
+    status: Literal["corrected"] = "corrected"
+    round_id: str
+    applied: bool = Field(True, description="整批是否已写入；成功时恒为 true。")
+    correction_count: int
+    corrections: list[CorrectionItemOut]
+    queued_samples: int
+    queued_token_count: int
+    inflight_sample_count: int = Field(
+        ..., description="未确认样本数（待队列 + 唯一未确认包内）；更正不增减样本，故不变。"
+    )
+    max_unconfirmed_samples: int
 
 
 class AckIn(BaseModel):

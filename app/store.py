@@ -68,6 +68,61 @@ class SampleTooLong(PackApiError):
     status_code = 422
 
 
+class CorrectionBatchRejected(PackApiError):
+    """整批更正存在校验失败条目：一条都不写入，失败明细见 details.failures。"""
+
+    code = "correction_batch_rejected"
+    status_code = 409
+
+
+# 更正逐条失败原因码（写入 error.details.failures[].reason）。
+CORRECTION_DUPLICATE_IN_BATCH = "duplicate_in_batch"
+CORRECTION_SAMPLE_UNKNOWN = "sample_unknown"
+CORRECTION_SAMPLE_NOT_QUEUED = "sample_not_queued"
+CORRECTION_OLD_SEQUENCE_MISMATCH = "old_sequence_mismatch"
+CORRECTION_NEW_EMPTY = "new_sequence_empty"
+CORRECTION_NEW_NOT_INTEGER = "new_sequence_not_integer"
+CORRECTION_NEW_NEGATIVE = "new_sequence_negative"
+CORRECTION_NEW_TOO_LONG = "new_sequence_too_long"
+
+
+def check_new_correction_tokens(
+    tokens: list[int], pack_len: int
+) -> tuple[str, str, dict[str, Any]] | None:
+    """按与 ``POST /samples`` 相同的交样规则校验新序列。
+
+    全部合法返回 ``None``；否则返回 ``(reason, message, extra_details)``。
+    Pydantic 模型已在入口拦掉大部分结构问题，这里保留业务级与直接调用
+    store 时的防御性校验（尤其是依赖轮次配置的长度上限）。
+    """
+    if len(tokens) == 0:
+        return (
+            CORRECTION_NEW_EMPTY,
+            "新序列不能为空（交样规则要求至少 1 个 token）",
+            {"new_length": 0, "pack_len": pack_len},
+        )
+    for token in tokens:
+        if isinstance(token, bool) or not isinstance(token, int):
+            return (
+                CORRECTION_NEW_NOT_INTEGER,
+                "新序列必须全部为整数 token ID",
+                {"offending_token": token},
+            )
+        if token < 0:
+            return (
+                CORRECTION_NEW_NEGATIVE,
+                "新序列不允许负数 token ID",
+                {"offending_token": token},
+            )
+    if len(tokens) > pack_len:
+        return (
+            CORRECTION_NEW_TOO_LONG,
+            f"新序列长度 {len(tokens)} 超过填包长 {pack_len}（样本须整条入包）",
+            {"new_length": len(tokens), "pack_len": pack_len},
+        )
+    return None
+
+
 class ClaimEnded(Exception):
     """领包时轮次已结束且无待领包（HTTP 410）。"""
 
@@ -294,6 +349,206 @@ class RoundStore:
                 "seq": seq,
                 "length": length,
                 "queued_samples": len(round_obj.queue),
+                "inflight_sample_count": round_obj.inflight_sample_count(),
+                "max_unconfirmed_samples": limit,
+            }
+
+    async def correct_samples(
+        self,
+        round_id: str,
+        items: list[tuple[str, list[int], list[int]]],
+    ) -> dict[str, Any]:
+        """成批原子更正待领样本的 token 序列。
+
+        契约（对应任务要求）：
+
+        * 每条给出 ``(sample_id, old_token_ids, new_token_ids)``；同批编号互不重复。
+        * 写入前在轮次锁内一次性校验全部条目：目标必须**仍在待领队列**
+          （已封包/不存在分别回报）、旧序列必须与当前序列逐 token 相符、
+          新序列必须符合交样规则（非空、非负整数、长度 ≤ pack_len）。
+        * 任一失败：抛 ``CorrectionBatchRejected``，details.failures 逐条给出
+          样本编号/原因/上下文，**整批不写入**，队列排位与名额完全不变。
+        * 全部通过：在队列原下标原位替换为新的 ``Sample``（保留 sample_id、
+          seq 与排位；样本数不变故已占名额不变），随后 ``notify_all``
+          唤醒正在 Condition 上凑包等待的 claim——醒来后按更正后的队列
+          重新选组合、重新判断封包条件。
+        * 已封包的包（含 outstanding 与历史包）载荷不可变，查包/重领/
+          凭原包号 ack 的路径完全不受更正影响。
+
+        临界区内没有 await 挂起点，与并发提交、领包封包串行化；
+        校验期间其他协程只会在锁上短暂等待，生产端交样与训练端封包
+        按原规则继续。
+        """
+        round_obj = self.get_round(round_id)
+        pack_len = round_obj.config.pack_len
+        limit = round_obj.config.max_unconfirmed_samples
+
+        async with round_obj.lock:
+            failures: list[dict[str, Any]] = []
+
+            # 1) 批内编号唯一性：同批编号互不重复。
+            first_seen: dict[str, int] = {}
+            duplicate_ids: set[str] = set()
+            for index, (sid, _old, _new) in enumerate(items):
+                if sid in first_seen:
+                    duplicate_ids.add(sid)
+                    failures.append(
+                        {
+                            "index": index,
+                            "sample_id": sid,
+                            "reason": CORRECTION_DUPLICATE_IN_BATCH,
+                            "message": (
+                                f"样本编号 {sid!r} 在同一批更正中重复："
+                                f"第 {first_seen[sid] + 1} 条与第 {index + 1} 条"
+                            ),
+                        }
+                    )
+                else:
+                    first_seen[sid] = index
+
+            # 当前待领队列下标；以及每个编号已落入的封包（用于回报“已先封包”）。
+            queue_index = {sample.sample_id: i for i, sample in enumerate(round_obj.queue)}
+            packaged_at: dict[str, Package] = {}
+            for pkg in round_obj.packages.values():
+                for sample in pkg.samples:
+                    packaged_at.setdefault(sample.sample_id, pkg)
+
+            # 2) 逐条校验；planned 记录通过条目的原位写入计划。
+            planned: list[tuple[int, Sample, tuple[int, ...]]] = []
+
+            for index, (sid, old_tokens, new_tokens) in enumerate(items):
+                if sid in duplicate_ids:
+                    # 重复编号已记录失败，不再对同一目标重复校验。
+                    continue
+
+                idx = queue_index.get(sid)
+                if idx is None:
+                    pkg = packaged_at.get(sid)
+                    if pkg is not None:
+                        is_outstanding = (
+                            round_obj.outstanding is not None
+                            and round_obj.outstanding.no == pkg.no
+                        )
+                        failures.append(
+                            {
+                                "index": index,
+                                "sample_id": sid,
+                                "reason": CORRECTION_SAMPLE_NOT_QUEUED,
+                                "message": (
+                                    f"样本 {sid!r} 已封入包 {pkg.no}"
+                                    f"（package_id={round_id}-p{pkg.no:04d}），"
+                                    "不在待领队列中，不能更正；已封包体保持原样，"
+                                    "训练端仍凭原包号确认"
+                                ),
+                                "package_no": pkg.no,
+                                "package_id": f"{round_id}-p{pkg.no:04d}",
+                                "currently_outstanding": is_outstanding,
+                            }
+                        )
+                    elif sid in round_obj.known_sample_ids:
+                        failures.append(
+                            {
+                                "index": index,
+                                "sample_id": sid,
+                                "reason": CORRECTION_SAMPLE_NOT_QUEUED,
+                                "message": (
+                                    f"样本 {sid!r} 已离开待领队列（不在当前队列），不能更正"
+                                ),
+                            }
+                        )
+                    else:
+                        failures.append(
+                            {
+                                "index": index,
+                                "sample_id": sid,
+                                "reason": CORRECTION_SAMPLE_UNKNOWN,
+                                "message": f"轮次 {round_id!r} 中不存在样本编号 {sid!r}",
+                            }
+                        )
+                    continue
+
+                current = round_obj.queue[idx]
+
+                # 旧序列必须与服务端当前序列逐 token 相符（乐观并发核对）。
+                if list(old_tokens) != list(current.token_ids):
+                    failures.append(
+                        {
+                            "index": index,
+                            "sample_id": sid,
+                            "reason": CORRECTION_OLD_SEQUENCE_MISMATCH,
+                            "message": (
+                                f"样本 {sid!r} 的旧序列与服务端当前序列不一致，"
+                                "请以查包/轮次状态中的最新序列为准后重试"
+                            ),
+                            "submitted_old_token_ids": list(old_tokens),
+                            "current_token_ids": list(current.token_ids),
+                            "current_length": current.length,
+                        }
+                    )
+                    continue
+
+                # 新序列必须符合交样规则（与 POST /samples 同一套约束）。
+                invalid = check_new_correction_tokens(new_tokens, pack_len)
+                if invalid is not None:
+                    reason, message, extra = invalid
+                    failures.append(
+                        {
+                            "index": index,
+                            "sample_id": sid,
+                            "reason": reason,
+                            "message": message,
+                            **extra,
+                        }
+                    )
+                    continue
+
+                planned.append((idx, current, tuple(new_tokens)))
+
+            # 3) 任一失败：整批拒绝，不做任何写入。
+            if failures:
+                raise CorrectionBatchRejected(
+                    f"整批更正未生效：{len(failures)} 条校验未通过"
+                    f"（共 {len(items)} 条），整批保持原状",
+                    {
+                        "round_id": round_id,
+                        "correction_count": len(items),
+                        "applied": False,
+                        "failure_count": len(failures),
+                        "failures": failures,
+                    },
+                )
+
+            # 4) 全部通过：原位替换。下标、sample_id、seq 均不变，
+            #    队列长度与 outstanding 不变 -> 排位与已占名额保留。
+            applied_items: list[dict[str, Any]] = []
+            for idx, current, new_tokens in planned:
+                round_obj.queue[idx] = Sample(
+                    sample_id=current.sample_id,
+                    seq=current.seq,
+                    token_ids=new_tokens,
+                )
+                applied_items.append(
+                    {
+                        "sample_id": current.sample_id,
+                        "seq": current.seq,
+                        "queue_position": idx,
+                        "old_length": current.length,
+                        "new_length": len(new_tokens),
+                    }
+                )
+
+            # 5) 唤醒等待中的领包请求；它回到循环后会用更正后的队列
+            #    重新 select_combo 并重新判定 min_tokens/满包/时限等封包条件。
+            round_obj.cond.notify_all()
+
+            return {
+                "status": "corrected",
+                "round_id": round_id,
+                "applied": True,
+                "correction_count": len(items),
+                "corrections": applied_items,
+                "queued_samples": len(round_obj.queue),
+                "queued_token_count": sum(sample.length for sample in round_obj.queue),
                 "inflight_sample_count": round_obj.inflight_sample_count(),
                 "max_unconfirmed_samples": limit,
             }

@@ -13,6 +13,8 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from .models import (
     AckIn,
     AckOut,
+    CorrectionBatchIn,
+    CorrectionBatchOut,
     PackageOut,
     RoundCreate,
     RoundInfoOut,
@@ -36,6 +38,9 @@ app = FastAPI(
         "领包最长等待时间、未确认样本数上限。\n"
         "2. 生产端 `POST /rounds/{id}/samples` 陆续提交编号唯一的 token ID 序列，"
         "最后 `POST /rounds/{id}/finish` 报送完成。\n"
+        "2b. 分词有误时，生产端可用 `POST /rounds/{id}/samples/correct` "
+        "成批更正**仍待领**样本的 token 序列（每条带样本编号、旧序列、新序列）；"
+        "整批原子生效，保留排位与已占名额，并立即唤醒等待中的领包按新队列重判。\n"
         "3. 训练端 `GET /rounds/{id}/claim` 领包；未确认期间重复领取返回原包；"
         "`POST /rounds/{id}/packages/{no}/ack` 凭包号确认释放名额。\n"
         "4. 无样本时区分 `status=empty`（暂空，可继续等）与 HTTP 410 "
@@ -178,6 +183,110 @@ async def submit_sample(round_id: str, body: SampleIn) -> dict:
         sample_id=body.normalized_sample_id,
         token_ids=body.token_ids,
     )
+
+
+@app.post(
+    "/rounds/{round_id}/samples/correct",
+    response_model=CorrectionBatchOut,
+    tags=["samples"],
+    summary="成批更正待领样本的 token ID（整批原子；保留排位/名额；唤醒等待领包）",
+    responses={
+        200: {
+            "description": "整批校验全部通过并已写入；返回每条更正的排位与长度回执及最新计数。",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "status": "corrected",
+                        "round_id": "r-demo",
+                        "applied": True,
+                        "correction_count": 2,
+                        "corrections": [
+                            {
+                                "sample_id": "s-0001",
+                                "seq": 1,
+                                "queue_position": 0,
+                                "old_length": 4,
+                                "new_length": 4,
+                            }
+                        ],
+                        "queued_samples": 2,
+                        "queued_token_count": 9,
+                        "inflight_sample_count": 2,
+                        "max_unconfirmed_samples": 16,
+                    }
+                }
+            },
+        },
+        409: {
+            "description": (
+                "整批未生效：存在目标已封包/编号未知、旧序列不符、批内编号重复或"
+                "新序列违反交样规则；`error.details.failures` 逐条给出样本与原因，"
+                "队列保持原状。"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "error": {
+                            "code": "correction_batch_rejected",
+                            "message": "整批更正未生效：1 条校验未通过（共 2 条），整批保持原状",
+                            "details": {
+                                "round_id": "r-demo",
+                                "correction_count": 2,
+                                "applied": False,
+                                "failure_count": 1,
+                                "failures": [
+                                    {
+                                        "index": 0,
+                                        "sample_id": "s-0001",
+                                        "reason": "sample_not_queued",
+                                        "message": "样本 's-0001' 已封入包 1 ……",
+                                        "package_no": 1,
+                                        "package_id": "r-demo-p0001",
+                                        "currently_outstanding": True,
+                                    }
+                                ],
+                            },
+                        }
+                    }
+                }
+            },
+        },
+        404: {"description": "轮次不存在"},
+        422: {"description": "请求体结构或字段约束不合法（空批次、负 token、缺字段等）"},
+    },
+)
+async def correct_sample_tokens(round_id: str, body: CorrectionBatchIn) -> dict:
+    items = [
+        (
+            item.normalized_sample_id,
+            list(item.old_token_ids),
+            list(item.new_token_ids),
+        )
+        for item in body.corrections
+    ]
+    return await store.correct_samples(round_id, items)
+
+
+@app.post(
+    "/rounds/{round_id}/corrections",
+    response_model=CorrectionBatchOut,
+    tags=["samples"],
+    include_in_schema=False,
+    summary="更正接口的路径别名（等价于 POST /rounds/{id}/samples/correct）",
+)
+async def correct_sample_tokens_alias(round_id: str, body: CorrectionBatchIn) -> dict:
+    return await correct_sample_tokens(round_id, body)
+
+
+@app.post(
+    "/rounds/{round_id}/samples/corrections",
+    response_model=CorrectionBatchOut,
+    tags=["samples"],
+    include_in_schema=False,
+    summary="更正接口的复数路径别名（等价于 POST /rounds/{id}/samples/correct）",
+)
+async def correct_sample_tokens_plural_alias(round_id: str, body: CorrectionBatchIn) -> dict:
+    return await correct_sample_tokens(round_id, body)
 
 
 # ---------------------------------------------------------------------------

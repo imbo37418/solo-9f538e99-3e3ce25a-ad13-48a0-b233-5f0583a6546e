@@ -9,7 +9,9 @@
   4. 未确认期间再次领包 -> 重领原包；凭包号 ack -> 名额释放；重复 ack -> 幂等不推进；
   5. 提交一批样本，演示 DP 选填充位最少组合（一条较短候选落选留队）；
   6. finish 报送完成，剩余样本“送完即发”；
-  7. 配额拒收演示（409 unconfirmed_quota_exceeded）。
+  7. 配额拒收演示（409 unconfirmed_quota_exceeded）；
+  8. 成批 token 更正：更正唤醒等待中的领包按新序列封包、
+     目标已先封包时整批退回且同批其他条目不变、旧序列不符逐条回报。
 
 用法：
     python examples/demo_client.py [BASE_URL]
@@ -296,6 +298,167 @@ def main() -> int:
     qlast = call("GET", f"/rounds/{qid}/claim")[1]
     call("POST", f"/rounds/{qid}/packages/{qlast['package_no']}/ack")
 
+    # ------------------------------------------------------------------
+    # 6) 成批 token 更正（本轮新增能力）
+    #    6a 更正唤醒等待中的 claim：错误短序列 -> 达到 min_tokens 的新序列
+    #    6b 目标先封包 -> 整批退回，同批合法条目也保持原状
+    #    6c 旧序列不符 -> 逐条回报原因，整批不写入
+    # ------------------------------------------------------------------
+    title("步骤 6：成批更正待领样本 token（原子生效 / 唤醒领包 / 整批退回）")
+
+    # 6a) 更正唤醒领包
+    crid = f"demo-correct-wake-{int(time.time())}"
+    status, _ = call("POST", "/rounds", {
+        "round_id": crid,
+        "pack_len": 32,
+        "min_tokens": 30,
+        "claim_wait_seconds": 4.0,
+        "max_unconfirmed_samples": 10,
+    })
+    check(status == 200, f"开更正唤醒轮次 {crid}（pack_len=32, min_tokens=30）")
+    status, _ = call("POST", f"/rounds/{crid}/samples",
+                     {"sample_id": "corr-wake", "token_ids": [101] * 6})
+    check(status == 200, "提交分词有误的 corr-wake（旧序列长度 6 < min_tokens=30）")
+
+    wake_claim: dict = {}
+
+    def claim_corr_wake() -> None:
+        st, bd = call("GET", f"/rounds/{crid}/claim")
+        wake_claim["status"] = st
+        wake_claim["body"] = bd
+
+    claim_thread = threading.Thread(target=claim_corr_wake, daemon=True)
+    claim_thread.start()
+    time.sleep(1.0)  # 确保 claim 已进入“未达期望量，等待”状态
+
+    status, corr = call("POST", f"/rounds/{crid}/samples/correct", {
+        "corrections": [{
+            "sample_id": "corr-wake",
+            "old_token_ids": [101] * 6,
+            "new_token_ids": [201] * 30,
+        }],
+    })
+    print(f"  [更正-唤醒] 响应 HTTP {status}: {json.dumps(corr, ensure_ascii=False)}")
+    check(status == 200 and corr.get("applied") is True
+          and corr.get("correction_count") == 1,
+          "更正批次整批生效（200 applied=true）")
+    crow = corr.get("corrections", [{}])[0]
+    check(crow.get("queue_position") == 0 and crow.get("seq") == 1
+          and crow.get("old_length") == 6 and crow.get("new_length") == 30,
+          "更正保留 seq=1 与队列排位 0，长度回执 6 -> 30")
+
+    claim_thread.join(timeout=8)
+    cw_status = wake_claim.get("status")
+    cw_pkg = wake_claim.get("body", {})
+    check(cw_status == 200 and cw_pkg.get("status") == "package",
+          f"更正唤醒的领包成功 HTTP {cw_status}")
+    if cw_status == 200:
+        print(f"  [更正-唤醒] 被唤醒封包 package_no={cw_pkg.get('package_no')} "
+              f"wait_ms={cw_pkg.get('wait_ms')} padding={cw_pkg.get('padding_count')}")
+        check([s["sample_id"] for s in cw_pkg.get("samples", [])] == ["corr-wake"],
+              "被唤醒的领包只含 corr-wake")
+        check(cw_pkg.get("token_ids") == [201] * 30 + [0, 0],
+              "封包使用更正后的新序列（30 个 201 + 2 个补齐 0）")
+        check(cw_pkg.get("real_token_count") == 30 and cw_pkg.get("padding_count") == 2,
+              "更正后真实 token=30 达到 min_tokens，立即按原规则封包")
+        check(cw_pkg.get("wait_ms", 0) >= 700,
+              f"claim 确实等待并被更正唤醒（wait_ms={cw_pkg.get('wait_ms')}）")
+        verify_package(cw_pkg)
+        status, ack = call("POST", f"/rounds/{crid}/packages/1/ack")
+        check(status == 200 and ack.get("advanced") is True, "唤醒包仍凭原包号 1 确认")
+    call("POST", f"/rounds/{crid}/finish")
+    status, ended = call("GET", f"/rounds/{crid}/claim")
+    check(status == 410 and ended.get("status") == "ended", "唤醒轮次收尾 410 ended")
+
+    # 6b) 目标先封包 -> 整批退回
+    rrid = f"demo-correct-rollback-{int(time.time())}"
+    status, _ = call("POST", "/rounds", {
+        "round_id": rrid,
+        "pack_len": 8,
+        "min_tokens": 1,
+        "claim_wait_seconds": 0.2,
+        "max_unconfirmed_samples": 10,
+    })
+    check(status == 200, f"开整批退回轮次 {rrid}（pack_len=8）")
+    call("POST", f"/rounds/{rrid}/samples",
+         {"sample_id": "corr-sealed", "token_ids": [1, 2, 3, 4, 5, 6, 7, 8]})
+    call("POST", f"/rounds/{rrid}/samples",
+         {"sample_id": "corr-queued", "token_ids": [9, 9]})
+    status, spkg = call("GET", f"/rounds/{rrid}/claim")
+    check(status == 200 and spkg.get("package_no") == 1
+          and [s["sample_id"] for s in spkg.get("samples", [])] == ["corr-sealed"],
+          "corr-sealed 满长先被封入包 1（corr-queued 仍在队列）")
+
+    status, rejected = call("POST", f"/rounds/{rrid}/samples/correct", {
+        "corrections": [
+            {"sample_id": "corr-sealed",
+             "old_token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+             "new_token_ids": [8, 7, 6, 5, 4, 3, 2, 1]},
+            {"sample_id": "corr-queued",
+             "old_token_ids": [9, 9],
+             "new_token_ids": [99, 99, 99]},
+        ]
+    })
+    print(f"  [更正-退回] 响应 HTTP {status}: "
+          f"{json.dumps(rejected, ensure_ascii=False)[:700]}")
+    check(status == 409
+          and rejected.get("error", {}).get("code") == "correction_batch_rejected",
+          "含已封包目标的批次返回 409 correction_batch_rejected")
+    details = rejected.get("error", {}).get("details", {})
+    failures = details.get("failures", [])
+    check(details.get("applied") is False and len(failures) == 1
+          and failures[0].get("sample_id") == "corr-sealed"
+          and failures[0].get("reason") == "sample_not_queued"
+          and failures[0].get("package_no") == 1,
+          "失败明细精确回报 corr-sealed / sample_not_queued / package_no=1")
+
+    status, orig = call("GET", f"/rounds/{rrid}/packages/1")
+    check(status == 200 and orig.get("token_ids") == [1, 2, 3, 4, 5, 6, 7, 8],
+          "查包 1 仍返回原包体（更正未触及已封包）")
+    status, replay = call("GET", f"/rounds/{rrid}/claim")
+    check(status == 200 and replay.get("package_no") == 1
+          and replay.get("replayed") is True
+          and replay.get("token_ids") == [1, 2, 3, 4, 5, 6, 7, 8],
+          "重领照常返回原包 1（replayed=true，包体不变）")
+    status, ack = call("POST", f"/rounds/{rrid}/packages/1/ack")
+    check(status == 200 and ack.get("advanced") is True, "训练端仍凭原包号 1 确认")
+
+    status, qpkg = call("GET", f"/rounds/{rrid}/claim")
+    check(status == 200 and qpkg.get("package_no") == 2
+          and [s["sample_id"] for s in qpkg.get("samples", [])] == ["corr-queued"],
+          "确认包 1 后 corr-queued 封入包 2")
+    check(qpkg.get("token_ids") == [9, 9, 0, 0, 0, 0, 0, 0],
+          "被退回批次中 corr-queued 的新序列 [99,99,99] 未生效，仍是旧序列 [9,9]")
+    verify_package(qpkg)
+    call("POST", f"/rounds/{rrid}/packages/2/ack")
+    call("POST", f"/rounds/{rrid}/finish")
+    status, ended = call("GET", f"/rounds/{rrid}/claim")
+    check(status == 410 and ended.get("status") == "ended", "整批退回轮次收尾 410 ended")
+
+    # 6c) 旧序列不符 -> 整批保留原状
+    mrid = f"demo-correct-mismatch-{int(time.time())}"
+    call("POST", "/rounds", {"round_id": mrid, "pack_len": 16, "min_tokens": 1,
+                             "claim_wait_seconds": 0.2, "max_unconfirmed_samples": 8})
+    call("POST", f"/rounds/{mrid}/samples", {"sample_id": "m1", "token_ids": [1, 2, 3]})
+    call("POST", f"/rounds/{mrid}/samples", {"sample_id": "m2", "token_ids": [4, 5]})
+    status, mism = call("POST", f"/rounds/{mrid}/samples/correct", {
+        "corrections": [
+            {"sample_id": "m1", "old_token_ids": [9, 9, 9], "new_token_ids": [7, 7]},
+            {"sample_id": "m2", "old_token_ids": [4, 5], "new_token_ids": [40, 50, 51]},
+        ]
+    })
+    check(status == 409
+          and mism.get("error", {}).get("details", {}).get("failures", [{}])[0]
+          .get("reason") == "old_sequence_mismatch"
+          and mism["error"]["details"]["failures"][0]["sample_id"] == "m1",
+          "旧序列不符回报 old_sequence_mismatch 并携带当前序列")
+    status, mpkg = call("GET", f"/rounds/{mrid}/claim")
+    check(mpkg.get("token_ids", [])[:5] == [1, 2, 3, 4, 5],
+          "旧序列不符整批退回：m1/m2 均保持原始序列封包")
+    call("POST", f"/rounds/{mrid}/packages/1/ack")
+    call("POST", f"/rounds/{mrid}/finish")
+    call("GET", f"/rounds/{mrid}/claim")
+
     return _finish(FAILURES)
 
 
@@ -307,7 +470,8 @@ def _finish(failures: list[str]) -> int:
             print(f"  - {item}")
         return 1
     print("✅ 全部检查通过：晚到并入包、重领原包、幂等确认、配额拒收、")
-    print("   最小填充组合、finish 即发、暂空/结束区分均符合预期。")
+    print("   最小填充组合、finish 即发、暂空/结束区分，")
+    print("   以及成批更正唤醒领包、目标先封包整批退回、旧序列不符原子保持均符合预期。")
     return 0
 
 
